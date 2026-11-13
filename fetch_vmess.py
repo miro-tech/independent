@@ -8,7 +8,7 @@ TOKEN = os.environ["DEVICE_TOKEN"]
 GIST = os.environ["GIST_ID"]
 GH = os.environ["GH_TOKEN"]
 
-COUNTRY = "cb7b2d44-91a5-4dc0-8f5b-9d2e3f2ffb3b"
+COUNTRY = "01a1892d-2d5e-7350-a206-41258bd45b5b"
 
 API = "https://api.dvpnsdk.com"
 
