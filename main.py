@@ -32,7 +32,7 @@ APP_TOKEN = os.getenv("DVPN_APP_TOKEN", "")
 
 COUNTRY = os.getenv(
     "DVPN_COUNTRY",
-    "01a1892d-2d49-78f7-84b2-c5008a136a44"
+    "secret"
 )
 
 IDEONE_ID = os.getenv("IDEONE_ID", "")
