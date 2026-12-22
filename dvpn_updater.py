@@ -1207,35 +1207,79 @@ def update_ideone(content):
         and IDEONE_USERNAME
     ):
         log("Ideone пропущен: Secrets не заданы.")
-        return
+        return False
 
     log("Обновляем Ideone...")
 
-    response = request(
-        "POST",
-        "https://ideone.com/",
-        cookies={
-            "autologin": IDEONE_AUTOLOGIN,
-            "autologin_u": IDEONE_USERNAME,
-        },
-        data={
-            "input": "",
-            "source": content,
-            "link": IDEONE_ID,
-            "only_save": "true",
-        },
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Referer": f"https://ideone.com/{IDEONE_ID}",
-        },
-    )
+    url = "https://ideone.com/submitedit"
 
-    if response.status_code not in (200, 302):
-        raise APIError(
-            f"Ideone update failed: HTTP {response.status_code}"
+    cookies = {
+        "autologin": IDEONE_AUTOLOGIN,
+        "autologin_u": IDEONE_USERNAME,
+    }
+
+    data = {
+        "input": "",
+        "source": content,
+        "link": IDEONE_ID,
+        "only_save": "true",
+    }
+
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Referer": f"https://ideone.com/{IDEONE_ID}",
+    }
+
+    try:
+        response = requests.post(
+            url,
+            cookies=cookies,
+            data=data,
+            headers=headers,
+            timeout=60,
+            allow_redirects=True,
         )
 
-    log("Ideone обновлён.")
+        log(f"Ideone HTTP: {response.status_code}")
+        log(f"Ideone final URL: {response.url}")
+        log(f"Ideone redirects: {len(response.history)}")
+
+        if response.status_code < 200 or response.status_code >= 400:
+            log("Ideone update FAILED")
+            log(response.text[:1000])
+            return False
+
+        log("Ideone POST accepted.")
+
+        # Проверяем, что сохранённый исходник совпадает с отправленным.
+        verify = requests.get(
+            f"https://ideone.com/{IDEONE_ID}",
+            cookies=cookies,
+            headers=headers,
+            timeout=60,
+        )
+
+        if verify.status_code != 200:
+            log(
+                f"Ideone verification failed: "
+                f"HTTP {verify.status_code}"
+            )
+            return False
+
+        if content.strip() in verify.text:
+            log("Ideone updated and verified.")
+            return True
+
+        log(
+            "Ideone POST completed, but source verification "
+            "was inconclusive."
+        )
+        log("Не подтверждаем обновление без проверки содержимого.")
+        return False
+
+    except requests.RequestException as e:
+        log(f"Ideone request error: {e}")
+        return False
 
 
 # ============================================================
