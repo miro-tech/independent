@@ -37,14 +37,13 @@ PAGE_SIZE = 10
 PAGE_DELAY = 2
 CREDENTIAL_DELAY = 4
 PROBE_LIMIT = 5
-
 TIMEOUT = 30
 
 session = requests.Session()
 
 session.headers.update({
     "Accept": "application/json",
-    "User-Agent": "DVPN-Updater/3.0"
+    "User-Agent": "DVPN-Updater/4.0"
 })
 
 
@@ -63,10 +62,10 @@ def fail(message):
 
 
 # ============================================================
-# HTTP
+# HTTP HELPERS
 # ============================================================
 
-def api_request(method, url, **kwargs):
+def request_with_retry(method, url, **kwargs):
     kwargs.setdefault("timeout", TIMEOUT)
 
     response = session.request(method, url, **kwargs)
@@ -80,6 +79,7 @@ def api_request(method, url, **kwargs):
             delay = 30
 
         log(f"HTTP 429. Ожидание {delay} секунд.")
+
         time.sleep(delay)
 
         response = session.request(method, url, **kwargs)
@@ -87,12 +87,35 @@ def api_request(method, url, **kwargs):
     return response
 
 
-def api_json(method, url, **kwargs):
-    response = api_request(method, url, **kwargs)
+def api_request(method, url, token=None, **kwargs):
+    headers = dict(kwargs.pop("headers", {}) or {})
+
+    if token:
+        headers["X-Device-Token"] = token
+
+    headers.setdefault("Accept", "application/json")
+    headers.setdefault("User-Agent", "DVPN-Updater/4.0")
+
+    return request_with_retry(
+        method,
+        url,
+        headers=headers,
+        **kwargs
+    )
+
+
+def api_json(method, url, token=None, **kwargs):
+    response = api_request(
+        method,
+        url,
+        token=token,
+        **kwargs
+    )
 
     if not response.ok:
         raise RuntimeError(
-            f"HTTP {response.status_code}: {response.text[:1000]}"
+            f"HTTP {response.status_code}: "
+            f"{response.text[:1000]}"
         )
 
     try:
@@ -113,15 +136,13 @@ def gist_headers():
         "Authorization": f"Bearer {GIST_TOKEN}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "DVPN-Updater/3.0"
+        "User-Agent": "DVPN-Updater/4.0"
     }
 
 
 def get_gist():
-    url = f"{GITHUB_API}/gists/{GIST_ID}"
-
     response = requests.get(
-        url,
+        f"{GITHUB_API}/gists/{GIST_ID}",
         headers=gist_headers(),
         timeout=TIMEOUT
     )
@@ -129,7 +150,8 @@ def get_gist():
     if not response.ok:
         fail(
             f"Не удалось прочитать Gist: "
-            f"HTTP {response.status_code} {response.text[:500]}"
+            f"HTTP {response.status_code}: "
+            f"{response.text[:500]}"
         )
 
     return response.json()
@@ -166,11 +188,9 @@ def read_device_token():
 
 def update_gist(files):
     """
-    Обновляет только переданные файлы.
-    Остальные файлы Gist сохраняются.
+    PATCH обновляет только указанные файлы.
+    Остальные файлы Gist не удаляются.
     """
-
-    url = f"{GITHUB_API}/gists/{GIST_ID}"
 
     payload = {
         "files": {
@@ -182,7 +202,7 @@ def update_gist(files):
     }
 
     response = requests.patch(
-        url,
+        f"{GITHUB_API}/gists/{GIST_ID}",
         headers=gist_headers(),
         json=payload,
         timeout=TIMEOUT
@@ -194,7 +214,7 @@ def update_gist(files):
             f"{response.text[:1000]}"
         )
 
-    log("Gist успешно обновлён: " + ", ".join(files.keys()))
+    log("Gist обновлён: " + ", ".join(files.keys()))
 
 
 # ============================================================
@@ -205,23 +225,23 @@ def create_device_token():
     if not APP_TOKEN:
         fail("DVPN_APP_TOKEN отсутствует в GitHub Secrets")
 
-    log("Создаём новый Device Token через POST /device...")
+    log("Создаём новый Device Token...")
 
-    response = api_request(
+    response = request_with_retry(
         "POST",
         f"{API}/device",
-        json={
-            "app_token": APP_TOKEN
-        },
+        json={"app_token": APP_TOKEN},
         headers={
             "Accept": "application/json",
-            "Content-Type": "application/json"
-        }
+            "Content-Type": "application/json",
+            "User-Agent": "DVPN-Updater/4.0"
+        },
+        timeout=TIMEOUT
     )
 
     if response.status_code != 200:
         raise RuntimeError(
-            f"Создание Device Token: HTTP {response.status_code}: "
+            f"POST /device HTTP {response.status_code}: "
             f"{response.text[:1000]}"
         )
 
@@ -238,7 +258,7 @@ def create_device_token():
 
 
 # ============================================================
-# COUNTRY
+# SERVER LIST
 # ============================================================
 
 def extract_list(payload):
@@ -265,16 +285,254 @@ def extract_list(payload):
     return []
 
 
-def resolve_country():
+def get_all_servers(token):
+    log("Получаем полный список V2RAY серверов...")
+
+    result = []
+    offset = 0
+
+    while True:
+        url = (
+            f"{API}/server"
+            f"?filter=V2RAY&offset={offset}&limit={PAGE_SIZE}"
+        )
+
+        payload = api_json(
+            "GET",
+            url,
+            token=token
+        )
+
+        page = extract_list(payload)
+
+        if not page:
+            break
+
+        result.extend(page)
+
+        log(
+            f"Страница offset={offset}: "
+            f"получено {len(page)}"
+        )
+
+        if len(page) < PAGE_SIZE:
+            break
+
+        offset += PAGE_SIZE
+        time.sleep(PAGE_DELAY)
+
+    unique = {}
+
+    for server in result:
+        if not isinstance(server, dict):
+            continue
+
+        server_id = server.get("id")
+
+        if server_id:
+            unique[server_id] = server
+
+    result = list(unique.values())
+
+    log(f"Всего серверов V2RAY: {len(result)}")
+
+    if not result:
+        fail("API не вернул ни одного V2RAY сервера")
+
+    return result
+
+
+# ============================================================
+# CREDENTIALS
+# ============================================================
+
+def credentials_request(token, server_id):
+    return api_request(
+        "POST",
+        f"{API}/server/{server_id}/credentials",
+        token=token
+    )
+
+
+def parse_credentials(response):
+    if response.status_code != 200:
+        return None
+
+    try:
+        payload = response.json()
+        data = payload["data"]
+
+        handshake = data["connection_handshake"]["response"]
+
+        addresses = handshake.get("addrs", [])
+        encoded = handshake.get("data", "")
+
+        if not data.get("uid") or not addresses or not encoded:
+            return None
+
+        decoded = json.loads(
+            base64.b64decode(encoded)
+        )
+
+        if not isinstance(decoded.get("metadata"), list):
+            return None
+
+        return data
+
+    except Exception:
+        return None
+
+
+def probe_token(token, servers):
+    """
+    Проверяет реальную возможность создания credentials.
+
+    HTTP 500/401/403 для всех контрольных серверов
+    означает, что токен не прошёл проверку.
+
+    Сетевые ошибки и 429 не считаются доказательством
+    неработоспособности токена.
+    """
+
+    log("Проверяем Device Token через credentials...")
+
+    statuses = []
+
+    for index, server in enumerate(
+        servers[:PROBE_LIMIT],
+        1
+    ):
+        server_id = server["id"]
+        name = server.get("name", server_id)
+
+        log(
+            f"Проверка [{index}/{min(len(servers), PROBE_LIMIT)}]: "
+            f"{name}"
+        )
+
+        try:
+            response = credentials_request(
+                token,
+                server_id
+            )
+
+        except requests.RequestException as error:
+            raise RuntimeError(
+                f"Сетевая ошибка при проверке credentials: {error}"
+            )
+
+        status = response.status_code
+        statuses.append(status)
+
+        credentials = parse_credentials(response)
+
+        if credentials:
+            log(f"Токен рабочий: {name}")
+            return server_id, credentials
+
+        log(
+            f"Credentials не получены: "
+            f"HTTP {status}"
+        )
+
+        if status == 429:
+            raise RuntimeError(
+                "API ограничил частоту запросов (429). "
+                "Токен не заменяем."
+            )
+
+        if status >= 500:
+            time.sleep(CREDENTIAL_DELAY)
+
+        else:
+            time.sleep(CREDENTIAL_DELAY)
+
+    # Временные ошибки сервера не доказывают
+    # неработоспособность Device Token.
+    if any(status >= 500 for status in statuses):
+        raise RuntimeError(
+            "Контрольные credentials получили HTTP 5xx. "
+            "Это может быть сбой API. Токен не заменяем."
+        )
+
+    if not statuses:
+        raise RuntimeError(
+            "Не удалось выполнить проверку credentials."
+        )
+
+    return None, None
+
+
+def get_working_token(old_token, servers):
+    if old_token:
+        log("Проверяем сохранённый токен из Gist...")
+
+        try:
+            server_id, credentials = probe_token(
+                old_token,
+                servers
+            )
+
+        except RuntimeError as error:
+            fail(str(error))
+
+        if credentials:
+            return old_token, server_id, credentials
+
+        log("Сохранённый токен не прошёл проверку credentials.")
+
+    log("Создаём новый Device Token...")
+
+    try:
+        new_token = create_device_token()
+    except Exception as error:
+        fail(str(error))
+
+    try:
+        server_id, credentials = probe_token(
+            new_token,
+            servers
+        )
+
+    except RuntimeError as error:
+        fail(
+            "Не удалось проверить новый токен: " + str(error)
+        )
+
+    if not credentials:
+        fail(
+            "Новый токен не смог создать credentials. "
+            "Старый токен в Gist не изменён."
+        )
+
+    # Записываем только после успешного credentials.
+    update_gist({
+        TOKEN_FILENAME: new_token + "\n"
+    })
+
+    log("Новый рабочий Device Token сохранён в Gist.")
+
+    return new_token, server_id, credentials
+
+
+# ============================================================
+# COUNTRY FILTER
+# ============================================================
+
+def resolve_country(token):
     if not COUNTRY_FILTER or COUNTRY_FILTER.lower() == "all":
         log("Фильтр страны: ALL")
         return None
 
     log("Получаем список стран...")
 
-    payload = api_json("GET", f"{API}/country")
-    countries = extract_list(payload)
+    payload = api_json(
+        "GET",
+        f"{API}/country",
+        token=token
+    )
 
+    countries = extract_list(payload)
     wanted = COUNTRY_FILTER.strip().lower()
 
     for country in countries:
@@ -288,220 +546,45 @@ def resolve_country():
             str(country.get("iso_code", ""))
         ]
 
-        if any(value.lower() == wanted for value in values if value):
+        if any(
+            value.lower() == wanted
+            for value in values
+            if value
+        ):
             country_id = country.get("id")
 
-            if not country_id:
-                break
-
-            log(f"Выбрана страна: {country.get('name', country_id)}")
-            return str(country_id)
-
-    fail(f"Страна '{COUNTRY_FILTER}' не найдена в /country")
-
-
-# ============================================================
-# SERVER LIST
-# ============================================================
-
-def get_servers(country_id=None):
-    log("Получаем список V2RAY серверов...")
-
-    result = []
-    offset = 0
-
-    while True:
-        url = (
-            f"{API}/server"
-            f"?filter=V2RAY&offset={offset}&limit={PAGE_SIZE}"
-        )
-
-        payload = api_json("GET", url)
-        page = extract_list(payload)
-
-        if not page:
-            break
-
-        selected = []
-
-        for server in page:
-            if not isinstance(server, dict):
-                continue
-
-            if not server.get("is_available", False):
-                continue
-
             if country_id:
-                if str(server.get("country_id", "")) != country_id:
-                    continue
+                log(
+                    "Выбрана страна: "
+                    + str(country.get("name", country_id))
+                )
 
-            selected.append(server)
+                return str(country_id)
 
-        result.extend(selected)
-
-        log(
-            f"Страница offset={offset}: "
-            f"получено {len(page)}, отобрано {len(selected)}"
-        )
-
-        if len(page) < PAGE_SIZE:
-            break
-
-        offset += PAGE_SIZE
-        time.sleep(PAGE_DELAY)
-
-    # Убираем повторяющиеся ID
-    unique = {}
-    for server in result:
-        server_id = server.get("id")
-        if server_id:
-            unique[server_id] = server
-
-    result = list(unique.values())
-
-    log(f"Доступных серверов: {len(result)}")
-
-    if not result:
-        fail("Нет доступных серверов для выбранного фильтра")
-
-    return result
-
-
-# ============================================================
-# CREDENTIALS
-# ============================================================
-
-def credentials_request(token, server_id):
-    headers = {
-        "X-Device-Token": token,
-        "Accept": "application/json",
-        "User-Agent": "DVPN-Updater/3.0"
-    }
-
-    response = api_request(
-        "POST",
-        f"{API}/server/{server_id}/credentials",
-        headers=headers
+    fail(
+        f"Страна '{COUNTRY_FILTER}' не найдена в /country"
     )
 
-    return response
 
+def filter_servers(servers, country_id):
+    result = []
 
-def parse_credentials(response):
-    if response.status_code != 200:
-        return None
+    for server in servers:
+        if not server.get("is_available", False):
+            continue
 
-    try:
-        payload = response.json()
-        data = payload["data"]
+        if country_id:
+            if str(server.get("country_id", "")) != country_id:
+                continue
 
-        handshake = data["connection_handshake"]["response"]
-        addresses = handshake.get("addrs", [])
-        encoded = handshake.get("data", "")
+        result.append(server)
 
-        if not data.get("uid") or not addresses or not encoded:
-            return None
+    log(f"Доступных серверов после фильтра: {len(result)}")
 
-        decoded = base64.b64decode(encoded)
-        metadata = json.loads(decoded)
+    if not result:
+        fail("Нет доступных серверов после фильтрации")
 
-        if not isinstance(metadata.get("metadata"), list):
-            return None
-
-        return data
-
-    except Exception:
-        return None
-
-
-def probe_token(token, servers):
-    """
-    Проверяет возможность создания credentials.
-    Не использует GET /device как критерий работоспособности.
-    """
-
-    log("Проверяем Device Token через создание credentials...")
-
-    statuses = []
-
-    for index, server in enumerate(servers[:PROBE_LIMIT], 1):
-        server_id = server["id"]
-        name = server.get("name", server_id)
-
-        log(f"Проверка [{index}/{min(len(servers), PROBE_LIMIT)}]: {name}")
-
-        try:
-            response = credentials_request(token, server_id)
-            statuses.append(response.status_code)
-
-            credentials = parse_credentials(response)
-
-            if credentials:
-                log(f"Device Token рабочий. Credentials получены: {name}")
-                return server_id, credentials
-
-            log(
-                f"Credentials не получены: "
-                f"HTTP {response.status_code}"
-            )
-
-        except requests.RequestException as error:
-            log(f"Сетевая ошибка при проверке: {error}")
-            raise RuntimeError(
-                "Сетевая ошибка проверки токена. "
-                "Новый токен создавать не будем."
-            )
-
-        time.sleep(CREDENTIAL_DELAY)
-
-    if statuses and all(status == 429 for status in statuses):
-        raise RuntimeError(
-            "Все проверочные запросы получили HTTP 429. "
-            "Токен не заменяем."
-        )
-
-    return None, None
-
-
-def get_working_token(old_token, servers):
-    if old_token:
-        try:
-            server_id, credentials = probe_token(old_token, servers)
-
-            if credentials:
-                return old_token, server_id, credentials
-
-            log(
-                "Старый токен не смог создать credentials "
-                "на проверенных серверах."
-            )
-
-        except RuntimeError as error:
-            fail(str(error))
-
-    log("Требуется новый Device Token.")
-
-    new_token = create_device_token()
-
-    try:
-        server_id, credentials = probe_token(new_token, servers)
-    except RuntimeError as error:
-        fail("Ошибка проверки нового токена: " + str(error))
-
-    if not credentials:
-        fail(
-            "Новый Device Token тоже не смог создать credentials. "
-            "Gist не изменён."
-        )
-
-    # Сохраняем токен только после успешного credentials.
-    update_gist({
-        TOKEN_FILENAME: new_token + "\n"
-    })
-
-    log("Новый рабочий Device Token сохранён в Gist.")
-
-    return new_token, server_id, credentials
+    return result
 
 
 # ============================================================
@@ -512,6 +595,7 @@ def generate_vmess(server, credentials):
     handshake = credentials["connection_handshake"]["response"]
 
     addresses = handshake.get("addrs", [])
+
     if not addresses:
         return []
 
@@ -522,7 +606,10 @@ def generate_vmess(server, credentials):
         return []
 
     encoded = handshake.get("data", "")
-    decoded = json.loads(base64.b64decode(encoded))
+
+    decoded = json.loads(
+        base64.b64decode(encoded)
+    )
 
     metadata_list = decoded.get("metadata", [])
 
@@ -537,11 +624,9 @@ def generate_vmess(server, credentials):
         if not port:
             continue
 
-        name = server.get("name", "DVPN")
-
         config = {
             "v": "2",
-            "ps": name,
+            "ps": server.get("name", "DVPN"),
             "add": address,
             "port": port,
             "id": uid,
@@ -565,7 +650,9 @@ def generate_vmess(server, credentials):
             ).encode()
         ).decode()
 
-        result.append("vmess://" + encoded_config)
+        result.append(
+            "vmess://" + encoded_config
+        )
 
     return result
 
@@ -631,20 +718,71 @@ def main():
     if not APP_TOKEN:
         fail("Не задан DVPN_APP_TOKEN")
 
-    # 1. Список серверов
-    country_id = resolve_country()
-    servers = get_servers(country_id)
-
-    # 2. Старый токен из Gist
+    # 1. Получаем серверы для проверки credentials.
+    # /server обязательно вызывается с токеном.
     old_token = read_device_token()
 
-    # 3. Проверка реальных credentials
-    token, probe_server_id, probe_credentials = get_working_token(
-        old_token,
-        servers
+    if not old_token:
+        log("В Gist нет сохранённого Device Token.")
+
+        # Для получения контрольных серверов нужен токен.
+        # Создаём временный новый токен, проверяем его,
+        # и сохраняем только после успешных credentials.
+        token = create_device_token()
+
+        try:
+            all_servers = get_all_servers(token)
+        except Exception as error:
+            fail(
+                "Не удалось получить контрольные серверы: "
+                + str(error)
+            )
+
+        try:
+            server_id, credentials = probe_token(
+                token,
+                all_servers
+            )
+        except RuntimeError as error:
+            fail(str(error))
+
+        if not credentials:
+            fail(
+                "Новый токен не прошёл проверку credentials."
+            )
+
+        update_gist({
+            TOKEN_FILENAME: token + "\n"
+        })
+
+        log("Новый Device Token сохранён в Gist.")
+
+    else:
+        # Важно: серверы получаем с токеном.
+        try:
+            all_servers = get_all_servers(old_token)
+        except Exception as error:
+            fail(
+                "Не удалось получить серверы со старым токеном: "
+                + str(error)
+            )
+
+        token, server_id, credentials = get_working_token(
+            old_token,
+            all_servers
+        )
+
+    # 2. Получаем страны с уже проверенным токеном.
+    country_id = resolve_country(token)
+
+    # 3. Применяем фильтр к списку серверов.
+    servers = filter_servers(
+        all_servers,
+        country_id
     )
 
-    # 4. Получение credentials и генерация VMess
+    # 4. Проверочный сервер мог не попасть в фильтр.
+    # Если он попал — используем его credentials повторно.
     vmess_links = []
     successful = 0
     failed = 0
@@ -658,29 +796,40 @@ def main():
         log(f"[{index}/{len(servers)}] {name}")
 
         try:
-            if server_id == probe_server_id:
-                credentials = probe_credentials
-                log("Используем уже полученные проверочные credentials.")
-            else:
-                response = credentials_request(token, server_id)
+            if server_id == server_id and server_id == server.get("id"):
+                # Используем контрольные credentials только
+                # для того сервера, на котором они получены.
+                pass
 
-                credentials = parse_credentials(response)
+            # Не используем контрольные credentials для другого
+            # сервера: получаем актуальные credentials.
+            if server_id == server.get("id"):
+                response = credentials_request(
+                    token,
+                    server_id
+                )
 
-                if not credentials:
-                    log(
-                        f"Credentials ошибка: "
-                        f"HTTP {response.status_code}"
-                    )
-                    failed += 1
-                    time.sleep(CREDENTIAL_DELAY)
-                    continue
+                current_credentials = parse_credentials(
+                    response
+                )
 
-            links = generate_vmess(server, credentials)
+            if not current_credentials:
+                log(
+                    "Credentials не получены: "
+                    f"HTTP {response.status_code}"
+                )
+                failed += 1
+                time.sleep(CREDENTIAL_DELAY)
+                continue
+
+            links = generate_vmess(
+                server,
+                current_credentials
+            )
 
             if links:
                 vmess_links.extend(links)
                 successful += 1
-
                 log(f"Добавлено VMess gRPC: {len(links)}")
             else:
                 log("gRPC metadata отсутствует.")
@@ -692,7 +841,6 @@ def main():
 
         time.sleep(CREDENTIAL_DELAY)
 
-    # Удаляем дубликаты ссылок, сохраняя порядок
     vmess_links = list(dict.fromkeys(vmess_links))
 
     if not vmess_links:
@@ -706,7 +854,7 @@ def main():
     log(f"VMess gRPC ссылок: {len(vmess_links)}")
     log("--------------------------------")
 
-    # 5. Публикация
+    # 5. Публикуем результат.
     update_ideone(output)
 
     update_gist({
