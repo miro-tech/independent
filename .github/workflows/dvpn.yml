@@ -1,14 +1,22 @@
-name: DVPN Credentials Diagnostic
+
+name: DVPN SDK Update
 
 on:
   workflow_dispatch:
 
+  schedule:
+    - cron: "0 2 * * 4"
+
 permissions:
   contents: read
 
+concurrency:
+  group: dvpn-sdk-update
+  cancel-in-progress: false
+
 jobs:
-  test:
-    name: Test DVPN credentials endpoint
+  update:
+    name: Generate VMess gRPC
     runs-on: ubuntu-latest
 
     steps:
@@ -20,63 +28,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install requests
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install requests
 
-      - name: Download Device Token
-        run: |
-          curl -fL \
-            "https://raw.githubusercontent.com/miro-tech/independent/main/device_token.txt" \
-            -o device_token.txt
+      - name: Run DVPN updater
+        env:
+          DVPN_APP_TOKEN: ${{ secrets.DVPN_APP_TOKEN }}
+          DVPN_COUNTRY: ${{ secrets.DVPN_COUNTRY }}
 
-          if [ ! -s device_token.txt ]; then
-            echo "ERROR: device_token.txt is empty"
-            exit 1
-          fi
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: ${{ secrets.GIST_ID }}
 
-      - name: Test credentials endpoint
-        run: |
-          python - <<'PY'
-          import requests
+          IDEONE_ID: ${{ secrets.IDEONE_ID }}
+          IDEONE_AUTOLOGIN: ${{ secrets.IDEONE_AUTOLOGIN }}
+          IDEONE_USERNAME: ${{ secrets.IDEONE_USERNAME }}
 
-          API = "https://swift-cedar-studio-1975.sbs"
-          SERVER_ID = "01a1a01e-1598-7f66-a320-f7d507adbd4d"
-
-          with open("device_token.txt", "r") as f:
-              token = f.read().strip()
-
-          if not token:
-              raise SystemExit("ERROR: Device Token is empty")
-
-          headers = {
-              "X-Device-Token": token,
-              "Accept": "application/json",
-              "User-Agent": "DVPN-Updater/2.0"
-          }
-
-          url = f"{API}/server/{SERVER_ID}/credentials"
-
-          print("Testing credentials endpoint...")
-          print("Server ID:", SERVER_ID)
-
-          try:
-              response = requests.post(
-                  url,
-                  headers=headers,
-                  timeout=30
-              )
-
-              print("\nHTTP:", response.status_code)
-              print("\nResponse headers:")
-              for key, value in response.headers.items():
-                  print(f"{key}: {value}")
-
-              print("\nResponse body:")
-              print(response.text[:2000])
-
-          except requests.RequestException as e:
-              print("REQUEST ERROR:", str(e))
-              raise
-          PY
+        run: python dvpn_updater.py
