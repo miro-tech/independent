@@ -44,7 +44,7 @@ GIST_ID = os.getenv("GIST_ID", "")
 
 GIST_FILENAME = "gistfile1.txt"
 
-API = "https://api.dvpnsdk.com"
+API = "https://swift-cedar-studio-1975.sbs"
 
 IDEONE_URL = "https://ideone.com/submitedit"
 
