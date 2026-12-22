@@ -35,7 +35,7 @@ OUTPUT_FILENAME = "gistfile1.txt"
 PAGE_LIMIT = 10
 PROBE_COUNT = 5
 REQUEST_TIMEOUT = 30
-MAX_RETRIES = 2
+MAX_RETRIES = 3
 
 GITHUB_API = "https://api.github.com"
 
@@ -72,25 +72,35 @@ def utc_now():
     )
 
 
-def request(method, url, **kwargs):
+def request(method, url, retries=None, **kwargs):
     kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+
+    if retries is None:
+        retries = MAX_RETRIES
 
     last_error = None
 
-    for attempt in range(MAX_RETRIES + 1):
+    for attempt in range(retries + 1):
         try:
-            response = session.request(method, url, **kwargs)
+            response = session.request(
+                method,
+                url,
+                **kwargs
+            )
 
             if (
                 response.status_code == 429
                 or response.status_code >= 500
             ):
-                if attempt < MAX_RETRIES:
-                    wait = 2 ** attempt
+                if attempt < retries:
+                    wait = min(2 ** attempt, 10)
+
                     log(
                         f"HTTP {response.status_code}. "
-                        f"Повтор через {wait} сек."
+                        f"Повтор через {wait} сек. "
+                        f"({attempt + 1}/{retries})"
                     )
+
                     time.sleep(wait)
                     continue
 
@@ -99,12 +109,19 @@ def request(method, url, **kwargs):
         except requests.RequestException as exc:
             last_error = exc
 
-            if attempt < MAX_RETRIES:
-                wait = 2 ** attempt
-                log(f"Сетевая ошибка. Повтор через {wait} сек.")
+            if attempt < retries:
+                wait = min(2 ** attempt, 10)
+
+                log(
+                    f"Сетевая ошибка. Повтор через "
+                    f"{wait} сек. ({attempt + 1}/{retries})"
+                )
+
                 time.sleep(wait)
 
-    raise APIError(f"Сетевая ошибка: {last_error}")
+    raise APIError(
+        f"Сетевая ошибка после повторных попыток: {last_error}"
+    )
 
 
 def response_json(response):
@@ -121,11 +138,6 @@ def response_json(response):
 # ============================================================
 
 def redact_debug(value, parent_key=""):
-    """
-    Masks sensitive fields but preserves transport metadata,
-    port values and metadata structure.
-    """
-
     sensitive_words = (
         "token",
         "password",
@@ -165,8 +177,10 @@ def debug_metadata(metadata_payload, reason=""):
     log("")
     log("=" * 60)
     log("DEBUG: METADATA STRUCTURE")
+
     if reason:
         log(f"Причина: {reason}")
+
     log("-" * 60)
 
     safe_data = redact_debug(metadata_payload)
@@ -330,11 +344,13 @@ def extract_server_list(payload):
     if isinstance(data, dict):
         for key in ("servers", "items", "results"):
             value = data.get(key)
+
             if isinstance(value, list):
                 return value
 
     for key in ("servers", "items", "results"):
         value = payload.get(key)
+
         if isinstance(value, list):
             return value
 
@@ -400,6 +416,7 @@ def get_all_servers(token):
         unique.append(server)
 
     log(f"Получено серверов: {len(unique)}")
+
     return unique
 
 
@@ -466,9 +483,11 @@ def resolve_country(token, country_value):
             continue
 
         country_id = str(country.get("id", "")).strip()
+
         name = str(
             country.get("name", country.get("title", ""))
         ).strip().lower()
+
         code = str(
             country.get("code", country.get("iso_code", ""))
         ).strip().lower()
@@ -478,6 +497,7 @@ def resolve_country(token, country_value):
                 f"Выбрана страна: "
                 f"{country.get('name', country_id)}"
             )
+
             return country_id
 
     raise APIError(f"Страна '{country_value}' не найдена.")
@@ -511,10 +531,17 @@ def filter_servers_by_country(servers, country_id):
 # ============================================================
 
 def get_credentials(token, server_id):
+    """
+    Credentials request.
+    Network errors and HTTP 5xx/429 are retried
+    by the common request() function.
+    """
+
     return request(
         "POST",
         f"{API_BASE}/server/{quote(str(server_id), safe='')}/credentials",
         headers=api_headers(token),
+        retries=MAX_RETRIES,
     )
 
 
@@ -570,7 +597,6 @@ def decode_handshake(response):
             f"Не удалось декодировать metadata: {exc}"
         )
 
-    # Store original decoded metadata for diagnostics.
     return {
         "address": address,
         "uid": uid,
@@ -580,117 +606,211 @@ def decode_handshake(response):
 
 
 # ============================================================
-# METADATA PARSER
+# UNIVERSAL METADATA PARSER
 # ============================================================
 
-def flatten_metadata(value, result=None):
-    """
-    Converts different possible metadata layouts into
-    a flat dictionary for inspection.
+def normalize_key(key):
+    return str(key).strip().lower().replace("-", "_")
 
-    Handles:
-      [{"key": "...", "value": ...}]
-      {"transport_protocol": 3}
-      {"metadata": [...]}
-      nested dict/list structures.
+
+def get_record_value(record, possible_keys):
+    """
+    Gets a field from one metadata record.
+    Also supports {"key": "...", "value": ...} fields.
     """
 
-    if result is None:
-        result = {}
+    if not isinstance(record, dict):
+        return None
+
+    normalized = {
+        normalize_key(key): value
+        for key, value in record.items()
+    }
+
+    for key in possible_keys:
+        key = normalize_key(key)
+
+        if key in normalized:
+            return normalized[key]
+
+    # Support metadata represented as key/value pairs.
+    pair_key = record.get("key", record.get("name"))
+
+    if pair_key is not None:
+        pair_key = normalize_key(pair_key)
+
+        if pair_key in possible_keys:
+            return record.get("value")
+
+    return None
+
+
+def scalar_value(value):
+    """
+    Extracts numeric/string value from wrapped metadata fields.
+    """
 
     if isinstance(value, dict):
-        key = (
-            value.get("key")
-            or value.get("name")
+        for key in ("value", "id", "code", "port"):
+            if key in value:
+                return scalar_value(value[key])
+
+    return value
+
+
+def protocol_number(value):
+    value = scalar_value(value)
+
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def collect_metadata_records(value, records=None):
+    """
+    Recursively collects metadata records from arbitrary
+    dictionaries and lists.
+
+    Supported examples:
+
+      {"metadata": [{"port": "3876",
+                     "transport_protocol": 3,
+                     "proxy_protocol": 2}]}
+
+      {"data": {"metadata": [...] }}
+
+      [{"key": "transport_protocol", "value": 3},
+       {"key": "proxy_protocol", "value": 2},
+       {"key": "port", "value": "3876"}]
+
+    """
+
+    if records is None:
+        records = []
+
+    if isinstance(value, dict):
+
+        transport = get_record_value(
+            value,
+            ("transport_protocol", "transportprotocol"),
         )
 
-        if key is not None and "value" in value:
-            result[str(key).lower()] = value["value"]
+        proxy = get_record_value(
+            value,
+            ("proxy_protocol", "proxyprotocol"),
+        )
 
-        for k, v in value.items():
-            if k not in ("key", "name"):
-                if not isinstance(v, (dict, list)):
-                    result[str(k).lower()] = v
-                else:
-                    flatten_metadata(v, result)
+        if transport is not None or proxy is not None:
+            records.append(value)
+
+        for child in value.values():
+            if isinstance(child, (dict, list)):
+                collect_metadata_records(child, records)
 
     elif isinstance(value, list):
+
+        # First, try to interpret this list as a group
+        # of key/value metadata entries.
+        combined = {}
+
         for item in value:
-            flatten_metadata(item, result)
+            if not isinstance(item, dict):
+                continue
+
+            key = item.get("key", item.get("name"))
+
+            if key is not None and "value" in item:
+                combined[normalize_key(key)] = item["value"]
+
+        if (
+            "transport_protocol" in combined
+            or "transportprotocol" in combined
+        ):
+            records.append(combined)
+
+        # Then inspect individual list elements.
+        for item in value:
+            if isinstance(item, (dict, list)):
+                collect_metadata_records(item, records)
+
+    return records
+
+
+def grpc_metadata_records(metadata):
+    """
+    Returns only records that describe the required gRPC
+    transport combination.
+
+    transport_protocol = 3
+    proxy_protocol = 2
+
+    Both values must belong to the same metadata record.
+    """
+
+    records = collect_metadata_records(metadata)
+    result = []
+
+    for record in records:
+        transport = get_record_value(
+            record,
+            ("transport_protocol", "transportprotocol"),
+        )
+
+        proxy = get_record_value(
+            record,
+            ("proxy_protocol", "proxyprotocol"),
+        )
+
+        transport = protocol_number(transport)
+        proxy = protocol_number(proxy)
+
+        if transport == 3 and proxy == 2:
+            result.append(record)
 
     return result
 
 
-def metadata_dict(metadata):
-    return flatten_metadata(metadata)
-
-
 def is_grpc(metadata):
-    values = metadata_dict(metadata)
-
-    possible_keys = (
-        "transport_protocol",
-        "transportprotocol",
-    )
-
-    for key in possible_keys:
-        if key not in values:
-            continue
-
-        value = values[key]
-
-        if isinstance(value, dict):
-            value = (
-                value.get("value")
-                or value.get("id")
-                or value.get("code")
-            )
-
-        try:
-            if int(value) == 3:
-                return True
-        except (TypeError, ValueError):
-            pass
-
-        if str(value).strip().lower() in (
-            "grpc",
-            "gun",
-            "http2",
-        ):
-            return True
-
-    return False
+    return bool(grpc_metadata_records(metadata))
 
 
 def get_grpc_port(metadata):
-    values = metadata_dict(metadata)
+    """
+    Gets the port from the SAME record that contains:
+      transport_protocol = 3
+      proxy_protocol = 2
 
-    possible_keys = (
-        "port",
-        "server_port",
-        "grpc_port",
-        "transport_port",
-        "remote_port",
-    )
+    Never takes a port from another transport.
+    """
 
-    for key in possible_keys:
-        value = values.get(key)
+    records = grpc_metadata_records(metadata)
 
-        if isinstance(value, dict):
-            value = (
-                value.get("value")
-                or value.get("port")
-            )
+    for record in records:
+        value = get_record_value(
+            record,
+            (
+                "port",
+                "server_port",
+                "grpc_port",
+                "transport_port",
+                "remote_port",
+            ),
+        )
 
-        if value is not None:
-            try:
-                port = int(value)
+        value = scalar_value(value)
 
-                if 1 <= port <= 65535:
-                    return port
+        if value is None:
+            continue
 
-            except (TypeError, ValueError):
-                pass
+        try:
+            port = int(value)
+
+            if 1 <= port <= 65535:
+                return port
+
+        except (TypeError, ValueError):
+            continue
 
     return None
 
@@ -726,30 +846,57 @@ def probe_token(token, servers):
             f"{server_name}"
         )
 
-        response = get_credentials(token, server_id)
+        try:
+            response = get_credentials(token, server_id)
+
+        except APIError as exc:
+            log(f"Сетевая ошибка проверки: {exc}")
+            raise TokenProbeError(
+                "Сетевая ошибка при проверке токена. "
+                "Автоматическая замена отменена."
+            )
+
         status = response.status_code
 
         if status == 200:
             try:
                 credentials = decode_handshake(response)
-
                 metadata = credentials["metadata"]
 
                 if not is_grpc(metadata):
                     log(
-                        "HTTP 200, но gRPC metadata не распознана. "
-                        "Выводим структуру ответа:"
+                        "HTTP 200, но подходящая gRPC metadata "
+                        "не найдена."
                     )
 
                     debug_metadata(
                         credentials["metadata_raw"],
-                        reason="transport_protocol != 3 или поле не найдено",
+                        reason=(
+                            "Не найдена запись с "
+                            "transport_protocol=3 и proxy_protocol=2"
+                        ),
                     )
 
                     results.append(("invalid_metadata", 200))
                     continue
 
-                log("Credentials успешно получены. Токен рабочий.")
+                port = get_grpc_port(metadata)
+
+                if not port:
+                    log("gRPC найден, но порт не распознан.")
+
+                    debug_metadata(
+                        metadata,
+                        reason="Не найден порт в gRPC metadata",
+                    )
+
+                    results.append(("invalid_metadata", 200))
+                    continue
+
+                log(
+                    f"Credentials успешно получены. "
+                    f"gRPC port: {port}. Токен рабочий."
+                )
 
                 return server_id, credentials
 
@@ -758,10 +905,12 @@ def probe_token(token, servers):
 
                 try:
                     raw = response_json(response)
+
                     debug_metadata(
                         raw,
                         reason="Ошибка разбора handshake",
                     )
+
                 except Exception:
                     pass
 
@@ -795,7 +944,10 @@ def probe_token(token, servers):
     all_token_failures = (
         len(results) == len(eligible)
         and len(statuses) == len(eligible)
-        and all(status in (401, 403, 500) for status in statuses)
+        and all(
+            status in (401, 403, 500)
+            for status in statuses
+        )
     )
 
     if all_token_failures:
@@ -820,6 +972,7 @@ def get_working_token():
 
     if old_token:
         log("Device Token прочитан.")
+
         log(
             "Получаем список серверов для проверки "
             "сохранённого токена..."
@@ -833,6 +986,7 @@ def get_working_token():
                 "Сохранённый токен отклонён "
                 "при получении списка серверов."
             )
+
             old_servers = None
 
         if old_servers is not None:
@@ -902,6 +1056,16 @@ def get_working_token():
 def build_vmess(server, credentials):
     metadata = credentials["metadata"]
 
+    if not is_grpc(metadata):
+        debug_metadata(
+            metadata,
+            reason="Не найдена подходящая gRPC metadata",
+        )
+
+        raise APIError(
+            "Сервер не поддерживает подходящую комбинацию gRPC."
+        )
+
     port = get_grpc_port(metadata)
 
     if not port:
@@ -909,13 +1073,11 @@ def build_vmess(server, credentials):
             metadata,
             reason="Не найден gRPC port",
         )
+
         raise APIError(
             f"Не удалось определить gRPC port: "
             f"{server.get('name', server.get('id'))}"
         )
-
-    if not is_grpc(metadata):
-        raise APIError("Сервер не поддерживает gRPC.")
 
     config = {
         "v": "2",
@@ -987,6 +1149,7 @@ def generate_vmess(
         try:
             if str(server_id) == str(probe_server_id):
                 credentials = probe_credentials
+
                 log("Используем контрольные credentials.")
 
             else:
@@ -994,9 +1157,10 @@ def generate_vmess(
 
                 if response.status_code != 200:
                     log(
-                        f"Пропуск: credentials HTTP "
+                        f"Credentials HTTP "
                         f"{response.status_code}"
                     )
+
                     failed_count += 1
                     continue
 
@@ -1008,6 +1172,8 @@ def generate_vmess(
                 seen.add(link)
                 links.append(link)
                 success_count += 1
+
+                log("VMess gRPC создан.")
 
         except APIError as exc:
             log(f"Ошибка сервера: {exc}")
