@@ -2,19 +2,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""
-DVPN SDK -> VMess gRPC -> Ideone + GitHub Gist.
-
-Device Token:
-  1. Read from Secret Gist.
-  2. Test credentials on up to 5 available servers.
-  3. If all control requests fail with 401/403/500, create a new token.
-  4. Save the new token to Gist ONLY after successful credentials.
-  5. Reuse successful probe credentials during VMess generation.
-
-Karing Ulink is intentionally removed.
-"""
-
 import os
 import sys
 import json
@@ -27,7 +14,7 @@ from datetime import datetime, timezone
 
 
 # ============================================================
-# CONFIGURATION
+# CONFIG
 # ============================================================
 
 API_BASE = "https://swift-cedar-studio-1975.sbs"
@@ -52,9 +39,15 @@ MAX_RETRIES = 2
 
 GITHUB_API = "https://api.github.com"
 
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "DVPN-Android-SDK/1.0",
+    "Accept": "application/json",
+})
+
 
 # ============================================================
-# EXCEPTIONS
+# EXCEPTIONS / LOGGING
 # ============================================================
 
 class APIError(Exception):
@@ -69,32 +62,17 @@ class TokenProbeError(Exception):
     pass
 
 
-# ============================================================
-# HTTP SESSION
-# ============================================================
-
-session = requests.Session()
-
-session.headers.update({
-    "User-Agent": "DVPN-Android-SDK/1.0",
-    "Accept": "application/json",
-})
-
-
 def log(message):
     print(message, flush=True)
 
 
 def utc_now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return datetime.now(timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%S UTC"
+    )
 
 
 def request(method, url, **kwargs):
-    """
-    Retry network errors and HTTP 429/5xx.
-    Never prints request headers or secrets.
-    """
-
     kwargs.setdefault("timeout", REQUEST_TIMEOUT)
 
     last_error = None
@@ -103,7 +81,10 @@ def request(method, url, **kwargs):
         try:
             response = session.request(method, url, **kwargs)
 
-            if response.status_code == 429 or response.status_code >= 500:
+            if (
+                response.status_code == 429
+                or response.status_code >= 500
+            ):
                 if attempt < MAX_RETRIES:
                     wait = 2 ** attempt
                     log(
@@ -122,7 +103,6 @@ def request(method, url, **kwargs):
                 wait = 2 ** attempt
                 log(f"Сетевая ошибка. Повтор через {wait} сек.")
                 time.sleep(wait)
-                continue
 
     raise APIError(f"Сетевая ошибка: {last_error}")
 
@@ -132,9 +112,82 @@ def response_json(response):
         return response.json()
     except Exception:
         raise APIError(
-            f"Сервер вернул некорректный JSON. "
-            f"HTTP {response.status_code}"
+            f"Некорректный JSON. HTTP {response.status_code}"
         )
+
+
+# ============================================================
+# DEBUG METADATA
+# ============================================================
+
+def redact_debug(value, parent_key=""):
+    """
+    Masks sensitive fields but preserves transport metadata,
+    port values and metadata structure.
+    """
+
+    sensitive_words = (
+        "token",
+        "password",
+        "secret",
+        "authorization",
+        "private",
+        "uid",
+        "uuid",
+        "address",
+        "ip_address",
+        "wallet",
+    )
+
+    key_lower = str(parent_key).lower()
+
+    if any(word in key_lower for word in sensitive_words):
+        return "<REDACTED>"
+
+    if isinstance(value, dict):
+        result = {}
+
+        for key, item in value.items():
+            result[key] = redact_debug(item, key)
+
+        return result
+
+    if isinstance(value, list):
+        return [
+            redact_debug(item, parent_key)
+            for item in value
+        ]
+
+    return value
+
+
+def debug_metadata(metadata_payload, reason=""):
+    log("")
+    log("=" * 60)
+    log("DEBUG: METADATA STRUCTURE")
+    if reason:
+        log(f"Причина: {reason}")
+    log("-" * 60)
+
+    safe_data = redact_debug(metadata_payload)
+
+    try:
+        print(
+            json.dumps(
+                safe_data,
+                ensure_ascii=False,
+                indent=2,
+            ),
+            flush=True,
+        )
+    except Exception as exc:
+        log(f"Не удалось вывести metadata: {exc}")
+        log(repr(safe_data))
+
+    log("=" * 60)
+    log("END DEBUG METADATA")
+    log("=" * 60)
+    log("")
 
 
 # ============================================================
@@ -150,11 +203,9 @@ def gist_headers():
 
 
 def get_gist():
-    url = f"{GITHUB_API}/gists/{GIST_ID}"
-
     response = request(
         "GET",
-        url,
+        f"{GITHUB_API}/gists/{GIST_ID}",
         headers=gist_headers(),
     )
 
@@ -197,13 +248,6 @@ def read_gist_file(filename):
 
 
 def update_gist_file(filename, content):
-    """
-    PATCH updates only the specified file.
-    Other Gist files are preserved.
-    """
-
-    url = f"{GITHUB_API}/gists/{GIST_ID}"
-
     payload = {
         "files": {
             filename: {
@@ -214,7 +258,7 @@ def update_gist_file(filename, content):
 
     response = request(
         "PATCH",
-        url,
+        f"{GITHUB_API}/gists/{GIST_ID}",
         headers=gist_headers(),
         json=payload,
     )
@@ -253,9 +297,7 @@ def create_device_token():
         "POST",
         f"{API_BASE}/device",
         headers=api_headers(),
-        json={
-            "app_token": APP_TOKEN
-        },
+        json={"app_token": APP_TOKEN},
     )
 
     if response.status_code != 200:
@@ -264,12 +306,9 @@ def create_device_token():
         )
 
     payload = response_json(response)
+    data = payload.get("data")
 
-    token = (
-        payload.get("data", {}).get("token")
-        if isinstance(payload.get("data"), dict)
-        else None
-    )
+    token = data.get("token") if isinstance(data, dict) else None
 
     if not token:
         raise APIError("API не вернул data.token.")
@@ -283,13 +322,6 @@ def create_device_token():
 # ============================================================
 
 def extract_server_list(payload):
-    """
-    Supports common response layouts:
-      data: [...]
-      data: {servers: [...]}
-      data: {items: [...]}
-    """
-
     data = payload.get("data")
 
     if isinstance(data, list):
@@ -337,8 +369,7 @@ def get_all_servers(token):
                 f"Получение серверов: HTTP {response.status_code}"
             )
 
-        payload = response_json(response)
-        page = extract_server_list(payload)
+        page = extract_server_list(response_json(response))
 
         if not page:
             break
@@ -353,7 +384,6 @@ def get_all_servers(token):
         if offset > 10000:
             raise APIError("Слишком много страниц серверов.")
 
-    # Remove duplicate IDs.
     unique = []
     seen = set()
 
@@ -391,15 +421,10 @@ def is_server_available(server):
 
 
 # ============================================================
-# COUNTRY FILTER
+# COUNTRY
 # ============================================================
 
 def resolve_country(token, country_value):
-    """
-    Returns a country ID if DVPN_COUNTRY is not 'all'.
-    Accepts an ID, country name or country code.
-    """
-
     if not country_value or country_value.lower() == "all":
         return None
 
@@ -425,7 +450,10 @@ def resolve_country(token, country_value):
     data = payload.get("data")
 
     if isinstance(data, dict):
-        countries = data.get("countries", data.get("items", []))
+        countries = data.get(
+            "countries",
+            data.get("items", []),
+        )
     elif isinstance(data, list):
         countries = data
     else:
@@ -446,12 +474,13 @@ def resolve_country(token, country_value):
         ).strip().lower()
 
         if wanted in (country_id.lower(), name, code):
-            log(f"Выбрана страна: {country.get('name', country_id)}")
+            log(
+                f"Выбрана страна: "
+                f"{country.get('name', country_id)}"
+            )
             return country_id
 
-    raise APIError(
-        f"Страна '{country_value}' не найдена в API."
-    )
+    raise APIError(f"Страна '{country_value}' не найдена.")
 
 
 def filter_servers_by_country(servers, country_id):
@@ -490,13 +519,7 @@ def get_credentials(token, server_id):
 
 
 def decode_handshake(response):
-    """
-    Validates credentials response and returns:
-      address, uid, metadata
-    """
-
     payload = response_json(response)
-
     data = payload.get("data")
 
     if not isinstance(data, dict):
@@ -538,47 +561,105 @@ def decode_handshake(response):
             validate=False,
         )
 
-        metadata_payload = json.loads(decoded.decode("utf-8"))
+        metadata_payload = json.loads(
+            decoded.decode("utf-8")
+        )
 
     except Exception as exc:
-        raise APIError(f"Не удалось декодировать metadata: {exc}")
+        raise APIError(
+            f"Не удалось декодировать metadata: {exc}"
+        )
 
-    if isinstance(metadata_payload, dict):
-        metadata = metadata_payload.get("metadata", [])
-    elif isinstance(metadata_payload, list):
-        metadata = metadata_payload
-    else:
-        metadata = []
-
-    if not isinstance(metadata, list):
-        raise APIError("Некорректный формат metadata.")
-
+    # Store original decoded metadata for diagnostics.
     return {
         "address": address,
         "uid": uid,
-        "metadata": metadata,
+        "metadata": metadata_payload,
+        "metadata_raw": metadata_payload,
     }
 
 
-def metadata_dict(metadata):
-    result = {}
+# ============================================================
+# METADATA PARSER
+# ============================================================
 
-    for item in metadata:
-        if not isinstance(item, dict):
-            continue
+def flatten_metadata(value, result=None):
+    """
+    Converts different possible metadata layouts into
+    a flat dictionary for inspection.
 
+    Handles:
+      [{"key": "...", "value": ...}]
+      {"transport_protocol": 3}
+      {"metadata": [...]}
+      nested dict/list structures.
+    """
+
+    if result is None:
+        result = {}
+
+    if isinstance(value, dict):
         key = (
-            item.get("key")
-            or item.get("name")
-            or item.get("type")
+            value.get("key")
+            or value.get("name")
         )
 
-        value = item.get("value")
+        if key is not None and "value" in value:
+            result[str(key).lower()] = value["value"]
 
-        if key is not None:
-            result[str(key).lower()] = value
+        for k, v in value.items():
+            if k not in ("key", "name"):
+                if not isinstance(v, (dict, list)):
+                    result[str(k).lower()] = v
+                else:
+                    flatten_metadata(v, result)
+
+    elif isinstance(value, list):
+        for item in value:
+            flatten_metadata(item, result)
 
     return result
+
+
+def metadata_dict(metadata):
+    return flatten_metadata(metadata)
+
+
+def is_grpc(metadata):
+    values = metadata_dict(metadata)
+
+    possible_keys = (
+        "transport_protocol",
+        "transportprotocol",
+    )
+
+    for key in possible_keys:
+        if key not in values:
+            continue
+
+        value = values[key]
+
+        if isinstance(value, dict):
+            value = (
+                value.get("value")
+                or value.get("id")
+                or value.get("code")
+            )
+
+        try:
+            if int(value) == 3:
+                return True
+        except (TypeError, ValueError):
+            pass
+
+        if str(value).strip().lower() in (
+            "grpc",
+            "gun",
+            "http2",
+        ):
+            return True
+
+    return False
 
 
 def get_grpc_port(metadata):
@@ -595,47 +676,23 @@ def get_grpc_port(metadata):
     for key in possible_keys:
         value = values.get(key)
 
+        if isinstance(value, dict):
+            value = (
+                value.get("value")
+                or value.get("port")
+            )
+
         if value is not None:
             try:
                 port = int(value)
+
                 if 1 <= port <= 65535:
                     return port
+
             except (TypeError, ValueError):
                 pass
 
-    # Some API responses may contain a nested port field.
-    for item in metadata:
-        if not isinstance(item, dict):
-            continue
-
-        for key in possible_keys:
-            value = item.get(key)
-
-            if value is not None:
-                try:
-                    port = int(value)
-                    if 1 <= port <= 65535:
-                        return port
-                except (TypeError, ValueError):
-                    pass
-
     return None
-
-
-def is_grpc(metadata):
-    values = metadata_dict(metadata)
-
-    for key, value in values.items():
-        if key in (
-            "transport_protocol",
-            "transportprotocol",
-        ):
-            try:
-                return int(value) == 3
-            except (TypeError, ValueError):
-                return False
-
-    return False
 
 
 # ============================================================
@@ -643,27 +700,14 @@ def is_grpc(metadata):
 # ============================================================
 
 def probe_token(token, servers):
-    """
-    Checks credentials on up to 5 available servers.
-
-    Returns:
-      (server_id, credentials)
-
-    Raises:
-      TokenRejected - all tested servers rejected the token.
-      TokenProbeError - insufficient evidence or API/network issue.
-    """
-
     eligible = [
         server for server in servers
         if is_server_available(server)
-    ]
-
-    eligible = eligible[:PROBE_COUNT]
+    ][:PROBE_COUNT]
 
     if not eligible:
         raise TokenProbeError(
-            "Нет доступных серверов для проверки Device Token."
+            "Нет доступных серверов для проверки токена."
         )
 
     log(
@@ -677,25 +721,32 @@ def probe_token(token, servers):
         server_id = server.get("id")
         server_name = server.get("name") or str(server_id)
 
-        log(f"Проверка [{index}/{len(eligible)}]: {server_name}")
+        log(
+            f"Проверка [{index}/{len(eligible)}]: "
+            f"{server_name}"
+        )
 
-        try:
-            response = get_credentials(token, server_id)
-
-        except APIError as exc:
-            raise TokenProbeError(
-                f"Сетевая/API ошибка при проверке [{index}]: {exc}"
-            )
-
+        response = get_credentials(token, server_id)
         status = response.status_code
 
         if status == 200:
             try:
                 credentials = decode_handshake(response)
 
-                if not is_grpc(credentials["metadata"]):
-                    log("HTTP 200, но сервер не вернул gRPC metadata.")
-                    results.append(("invalid_handshake", status))
+                metadata = credentials["metadata"]
+
+                if not is_grpc(metadata):
+                    log(
+                        "HTTP 200, но gRPC metadata не распознана. "
+                        "Выводим структуру ответа:"
+                    )
+
+                    debug_metadata(
+                        credentials["metadata_raw"],
+                        reason="transport_protocol != 3 или поле не найдено",
+                    )
+
+                    results.append(("invalid_metadata", 200))
                     continue
 
                 log("Credentials успешно получены. Токен рабочий.")
@@ -703,20 +754,28 @@ def probe_token(token, servers):
                 return server_id, credentials
 
             except APIError as exc:
-                log(f"HTTP 200, но handshake некорректен: {exc}")
-                results.append(("invalid_handshake", status))
+                log(f"HTTP 200, ошибка разбора handshake: {exc}")
+
+                try:
+                    raw = response_json(response)
+                    debug_metadata(
+                        raw,
+                        reason="Ошибка разбора handshake",
+                    )
+                except Exception:
+                    pass
+
+                results.append(("invalid_handshake", 200))
                 continue
 
         log(f"Credentials не получены: HTTP {status}")
         results.append(("http", status))
 
-        # 429 is never a reason to rotate a token.
         if status == 429:
             raise TokenProbeError(
                 "API вернул HTTP 429. Токен не меняем."
             )
 
-        # A network/server outage is not proof of an invalid token.
         if status >= 500 and status != 500:
             raise TokenProbeError(
                 f"API вернул HTTP {status}. Токен не меняем."
@@ -727,8 +786,6 @@ def probe_token(token, servers):
                 f"Неожиданный HTTP {status}. Токен не меняем."
             )
 
-    # Rotation is allowed only if every control server returned
-    # one of these token-rejection responses.
     statuses = [
         status
         for kind, status in results
@@ -754,43 +811,33 @@ def probe_token(token, servers):
 
 
 # ============================================================
-# TOKEN SELECTION / ROTATION
+# TOKEN MANAGEMENT
 # ============================================================
 
 def get_working_token():
-    """
-    Reads saved token, tests it, and rotates only when necessary.
-    """
-
-    old_token = ""
-
-    try:
-        log("Читаем Device Token из Gist...")
-        old_token = read_gist_file(TOKEN_FILENAME)
-
-        if old_token:
-            log("Device Token прочитан.")
-        else:
-            log("В Gist пока нет Device Token.")
-
-    except APIError as exc:
-        raise APIError(f"Ошибка чтения Device Token из Gist: {exc}")
+    log("Читаем Device Token из Gist...")
+    old_token = read_gist_file(TOKEN_FILENAME)
 
     if old_token:
-        log("Получаем список серверов для проверки сохранённого токена...")
+        log("Device Token прочитан.")
+        log(
+            "Получаем список серверов для проверки "
+            "сохранённого токена..."
+        )
 
         try:
             old_servers = get_all_servers(old_token)
 
         except TokenRejected:
             log(
-                "Сохранённый токен отклонён при получении списка серверов."
+                "Сохранённый токен отклонён "
+                "при получении списка серверов."
             )
             old_servers = None
 
         if old_servers is not None:
             try:
-                probe_server_id, probe_credentials = probe_token(
+                probe_id, probe_credentials = probe_token(
                     old_token,
                     old_servers,
                 )
@@ -798,7 +845,7 @@ def get_working_token():
                 return (
                     old_token,
                     old_servers,
-                    probe_server_id,
+                    probe_id,
                     probe_credentials,
                 )
 
@@ -811,17 +858,15 @@ def get_working_token():
                 )
 
     else:
-        log("Сохранённого токена нет. Создаём новый.")
+        log("Сохранённого токена нет.")
 
-    # A new token is created only after the old one was rejected
-    # or there was no saved token.
     new_token = create_device_token()
 
     log("Получаем список серверов с новым токеном...")
     new_servers = get_all_servers(new_token)
 
     try:
-        probe_server_id, probe_credentials = probe_token(
+        probe_id, probe_credentials = probe_token(
             new_token,
             new_servers,
         )
@@ -833,8 +878,7 @@ def get_working_token():
         )
         raise
 
-    # Save only after successful credentials.
-    log("Новый токен прошёл проверку. Сохраняем его в Gist...")
+    log("Новый токен прошёл проверку. Сохраняем в Gist...")
 
     update_gist_file(
         TOKEN_FILENAME,
@@ -846,37 +890,39 @@ def get_working_token():
     return (
         new_token,
         new_servers,
-        probe_server_id,
+        probe_id,
         probe_credentials,
     )
 
 
 # ============================================================
-# VMESS GENERATION
+# VMESS
 # ============================================================
 
 def build_vmess(server, credentials):
-    address = credentials["address"]
-    uid = credentials["uid"]
     metadata = credentials["metadata"]
 
     port = get_grpc_port(metadata)
 
     if not port:
+        debug_metadata(
+            metadata,
+            reason="Не найден gRPC port",
+        )
         raise APIError(
-            f"Не удалось определить gRPC port для "
-            f"{server.get('name', server.get('id'))}."
+            f"Не удалось определить gRPC port: "
+            f"{server.get('name', server.get('id'))}"
         )
 
     if not is_grpc(metadata):
-        raise APIError("Сервер не поддерживает gRPC transport.")
+        raise APIError("Сервер не поддерживает gRPC.")
 
     config = {
         "v": "2",
         "ps": str(server.get("name") or "DVPN"),
-        "add": address,
+        "add": credentials["address"],
         "port": str(port),
-        "id": uid,
+        "id": credentials["uid"],
         "aid": "0",
         "scy": "auto",
         "net": "grpc",
@@ -900,13 +946,21 @@ def build_vmess(server, credentials):
     return "vmess://" + encoded
 
 
-def generate_vmess(token, servers, probe_server_id, probe_credentials):
+def generate_vmess(
+    token,
+    servers,
+    probe_server_id,
+    probe_credentials,
+):
     available = [
         server for server in servers
         if is_server_available(server)
     ]
 
-    country_id = resolve_country(token, COUNTRY_FILTER)
+    country_id = resolve_country(
+        token,
+        COUNTRY_FILTER,
+    )
 
     selected = filter_servers_by_country(
         available,
@@ -931,10 +985,9 @@ def generate_vmess(token, servers, probe_server_id, probe_credentials):
         log(f"[{index}/{len(selected)}] {server_name}")
 
         try:
-            # Reuse the exact successful probe credentials.
             if str(server_id) == str(probe_server_id):
                 credentials = probe_credentials
-                log("Используем ранее полученные контрольные credentials.")
+                log("Используем контрольные credentials.")
 
             else:
                 response = get_credentials(token, server_id)
@@ -965,7 +1018,9 @@ def generate_vmess(token, servers, probe_server_id, probe_credentials):
             failed_count += 1
 
     if not links:
-        raise APIError("Не удалось создать ни одной VMess gRPC ссылки.")
+        raise APIError(
+            "Не удалось создать ни одной VMess gRPC ссылки."
+        )
 
     log("")
     log(f"Успешно: {success_count}")
@@ -985,30 +1040,24 @@ def update_ideone(content):
         and IDEONE_AUTOLOGIN
         and IDEONE_USERNAME
     ):
-        log("Ideone пропущен: не заданы необходимые Secrets.")
+        log("Ideone пропущен: Secrets не заданы.")
         return
 
     log("Обновляем Ideone...")
 
-    url = "https://ideone.com/"
-
-    cookies = {
-        "autologin": IDEONE_AUTOLOGIN,
-        "autologin_u": IDEONE_USERNAME,
-    }
-
-    data = {
-        "input": "",
-        "source": content,
-        "link": IDEONE_ID,
-        "only_save": "true",
-    }
-
     response = request(
         "POST",
-        url,
-        cookies=cookies,
-        data=data,
+        "https://ideone.com/",
+        cookies={
+            "autologin": IDEONE_AUTOLOGIN,
+            "autologin_u": IDEONE_USERNAME,
+        },
+        data={
+            "input": "",
+            "source": content,
+            "link": IDEONE_ID,
+            "only_save": "true",
+        },
         headers={
             "User-Agent": "Mozilla/5.0",
             "Referer": f"https://ideone.com/{IDEONE_ID}",
@@ -1035,26 +1084,24 @@ def validate_environment():
     }
 
     missing = [
-        name for name, value in required.items()
+        key for key, value in required.items()
         if not value
     ]
 
     if missing:
         raise APIError(
-            "Не заданы обязательные GitHub Secrets: "
+            "Не заданы GitHub Secrets: "
             + ", ".join(missing)
         )
 
 
 def main():
-    log("=" * 60)
     log("DVPN VMess gRPC updater started")
     log(utc_now())
     log("=" * 60)
 
     validate_environment()
 
-    # 1. Get a token that has passed real credentials validation.
     (
         token,
         servers,
@@ -1062,7 +1109,6 @@ def main():
         probe_credentials,
     ) = get_working_token()
 
-    # 2. Generate VMess gRPC only.
     content = generate_vmess(
         token,
         servers,
@@ -1070,10 +1116,8 @@ def main():
         probe_credentials,
     )
 
-    # 3. Update Ideone.
     update_ideone(content)
 
-    # 4. Update only gistfile1.txt.
     update_gist_file(
         OUTPUT_FILENAME,
         content,
