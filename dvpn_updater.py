@@ -7,736 +7,719 @@ import sys
 import json
 import time
 import base64
-from datetime import datetime, timezone
-from urllib.parse import quote
-
 import requests
 
+from datetime import datetime, timezone
 
-# ===================== SETTINGS =====================
 
-API = os.getenv(
-    "DVPN_API",
-    "https://swift-cedar-studio-1975.sbs"
-).rstrip("/")
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-COUNTRY = os.getenv("DVPN_COUNTRY", "all").strip()
+API = "https://swift-cedar-studio-1975.sbs"
+GITHUB_API = "https://api.github.com"
+IDEONE_URL = "https://ideone.com/submitedit"
+
+GIST_ID = os.getenv("GIST_ID", "").strip()
+GIST_TOKEN = os.getenv("GIST_TOKEN", "").strip()
 
 APP_TOKEN = os.getenv("DVPN_APP_TOKEN", "").strip()
-
-TOKEN_FILE = os.getenv("DEVICE_TOKEN_FILE", "device_token.txt")
-
-TOKEN_REPO = os.getenv(
-    "DEVICE_TOKEN_REPO",
-    "miro-tech/independent"
-)
-
-TOKEN_BRANCH = os.getenv("DEVICE_TOKEN_BRANCH", "main")
-TOKEN_PATH = os.getenv("DEVICE_TOKEN_PATH", "device_token.txt")
-
-REPO_TOKEN = os.getenv("INDEPENDENT_REPO_TOKEN", "").strip()
+COUNTRY_FILTER = os.getenv("DVPN_COUNTRY", "all").strip()
 
 IDEONE_ID = os.getenv("IDEONE_ID", "").strip()
 IDEONE_AUTOLOGIN = os.getenv("IDEONE_AUTOLOGIN", "").strip()
 IDEONE_USERNAME = os.getenv("IDEONE_USERNAME", "").strip()
 
-GIST_TOKEN = os.getenv("GIST_TOKEN", "").strip()
-GIST_ID = os.getenv("GIST_ID", "").strip()
+TOKEN_FILENAME = "device_token.txt"
+OUTPUT_FILENAME = "gistfile1.txt"
 
 PAGE_SIZE = 10
 PAGE_DELAY = 2
-SERVER_DELAY = 4
-REQUEST_TIMEOUT = 30
+CREDENTIAL_DELAY = 4
+PROBE_LIMIT = 5
+
+TIMEOUT = 30
 
 session = requests.Session()
+
 session.headers.update({
-    "User-Agent": "DVPN-Updater/2.0",
-    "Accept": "application/json"
+    "Accept": "application/json",
+    "User-Agent": "DVPN-Updater/3.0"
 })
 
-device_token = ""
-auth_refresh_attempted = False
 
-
-# ===================== LOGGING =====================
+# ============================================================
+# LOGGING
+# ============================================================
 
 def log(message):
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     print(f"[{now}] {message}", flush=True)
 
 
-class UpdaterError(Exception):
-    pass
+def fail(message):
+    log("FATAL: " + message)
+    sys.exit(1)
 
 
-# ===================== TOKEN FILE =====================
+# ============================================================
+# HTTP
+# ============================================================
 
-def read_token_file():
-    try:
-        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    except FileNotFoundError:
-        return ""
+def api_request(method, url, **kwargs):
+    kwargs.setdefault("timeout", TIMEOUT)
 
+    response = session.request(method, url, **kwargs)
 
-def write_token_file(token):
-    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
-        f.write(token.strip() + "\n")
+    if response.status_code == 429:
+        retry_after = response.headers.get("Retry-After", "30")
 
-
-def github_headers():
-    return {
-        "Authorization": f"Bearer {REPO_TOKEN}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "DVPN-Updater"
-    }
-
-
-def publish_token(token):
-    if not REPO_TOKEN:
-        raise UpdaterError(
-            "Новый Device Token создан, но отсутствует "
-            "INDEPENDENT_REPO_TOKEN в GitHub Secrets."
-        )
-
-    url = (
-        f"https://api.github.com/repos/{TOKEN_REPO}"
-        f"/contents/{quote(TOKEN_PATH, safe='/')}"
-    )
-
-    headers = github_headers()
-
-    response = session.get(
-        url,
-        headers=headers,
-        params={"ref": TOKEN_BRANCH},
-        timeout=REQUEST_TIMEOUT
-    )
-
-    if response.status_code == 200:
-        sha = response.json().get("sha")
-    elif response.status_code == 404:
-        sha = None
-    else:
-        raise UpdaterError(
-            f"GitHub: не удалось прочитать файл: "
-            f"HTTP {response.status_code}: {response.text[:300]}"
-        )
-
-    payload = {
-        "message": "Update DVPN device token",
-        "content": base64.b64encode(
-            (token.strip() + "\n").encode()
-        ).decode(),
-        "branch": TOKEN_BRANCH
-    }
-
-    if sha:
-        payload["sha"] = sha
-
-    response = session.put(
-        url,
-        headers=headers,
-        json=payload,
-        timeout=REQUEST_TIMEOUT
-    )
-
-    if response.status_code not in (200, 201):
-        raise UpdaterError(
-            f"GitHub: не удалось сохранить Device Token: "
-            f"HTTP {response.status_code}: {response.text[:500]}"
-        )
-
-    log("Device Token обновлён в GitHub.")
-
-
-# ===================== API =====================
-
-def api_request(method, path, auth=True, **kwargs):
-    headers = dict(kwargs.pop("headers", {}))
-
-    if auth and device_token:
-        headers["X-Device-Token"] = device_token
-
-    headers.setdefault("Accept", "application/json")
-
-    url = path if path.startswith("http") else API + path
-
-    return session.request(
-        method,
-        url,
-        headers=headers,
-        timeout=REQUEST_TIMEOUT,
-        **kwargs
-    )
-
-
-def validate_token(token):
-    global device_token
-
-    device_token = token.strip()
-
-    if not device_token:
-        return False
-
-    try:
-        response = api_request("GET", "/device")
-    except requests.RequestException as exc:
-        raise UpdaterError(f"Ошибка проверки Device Token: {exc}")
-
-    if response.status_code == 200:
         try:
-            body = response.json()
-            data = body.get("data", body)
-
-            if isinstance(data, dict):
-                if data.get("is_banned") is True:
-                    log("Device Token заблокирован.")
-                    return False
-
-                if data.get("is_activated") is False:
-                    log("Device Token не активирован.")
-                    return False
-
+            delay = max(1, min(int(retry_after), 180))
         except ValueError:
-            pass
+            delay = 30
 
-        log("Device Token действителен.")
-        return True
+        log(f"HTTP 429. Ожидание {delay} секунд.")
+        time.sleep(delay)
 
-    if response.status_code in (401, 403):
-        log(f"Device Token отклонён: HTTP {response.status_code}")
-        return False
-
-    raise UpdaterError(
-        f"Проверка Device Token: HTTP {response.status_code}: "
-        f"{response.text[:300]}"
-    )
-
-
-def create_device_token():
-    global device_token
-
-    if not APP_TOKEN:
-        raise UpdaterError("Отсутствует DVPN_APP_TOKEN в GitHub Secrets.")
-
-    log("Создаём новый Device Token через POST /device.")
-
-    response = api_request(
-        "POST",
-        "/device",
-        auth=False,
-        json={"app_token": APP_TOKEN}
-    )
-
-    if response.status_code not in (200, 201):
-        raise UpdaterError(
-            f"POST /device: HTTP {response.status_code}: "
-            f"{response.text[:500]}"
-        )
-
-    try:
-        body = response.json()
-        data = body.get("data", {})
-        token = data.get("token") or body.get("token")
-    except (ValueError, AttributeError):
-        token = None
-
-    if not isinstance(token, str) or not token.strip():
-        raise UpdaterError("POST /device не вернул data.token.")
-
-    token = token.strip()
-
-    if not validate_token(token):
-        raise UpdaterError("Новый Device Token не прошёл проверку.")
-
-    write_token_file(token)
-    publish_token(token)
-
-    log("Новый Device Token сохранён.")
-    return token
-
-
-def load_device_token():
-    token = read_token_file()
-
-    if token and validate_token(token):
-        return token
-
-    log("Локальный Device Token отсутствует или недействителен.")
-    return create_device_token()
-
-
-def authorized_request(method, path, **kwargs):
-    global auth_refresh_attempted
-
-    response = api_request(method, path, **kwargs)
-
-    if response.status_code in (401, 403):
-        if auth_refresh_attempted:
-            raise UpdaterError(
-                f"Повторная ошибка авторизации: HTTP {response.status_code}"
-            )
-
-        auth_refresh_attempted = True
-
-        log(f"HTTP {response.status_code}: обновляем Device Token.")
-
-        create_device_token()
-
-        response = api_request(method, path, **kwargs)
+        response = session.request(method, url, **kwargs)
 
     return response
 
 
-def get_json_data(response, label):
-    if response.status_code != 200:
-        raise UpdaterError(
-            f"{label}: HTTP {response.status_code}: "
-            f"{response.text[:400]}"
+def api_json(method, url, **kwargs):
+    response = api_request(method, url, **kwargs)
+
+    if not response.ok:
+        raise RuntimeError(
+            f"HTTP {response.status_code}: {response.text[:1000]}"
         )
 
     try:
-        body = response.json()
-    except ValueError:
-        raise UpdaterError(f"{label}: ответ не является JSON.")
-
-    return body.get("data", body)
+        return response.json()
+    except Exception:
+        raise RuntimeError("API вернул некорректный JSON")
 
 
-# ===================== COUNTRIES =====================
+# ============================================================
+# GITHUB GIST
+# ============================================================
 
-def get_countries():
-    response = authorized_request("GET", "/country")
-    data = get_json_data(response, "GET /country")
+def gist_headers():
+    if not GIST_TOKEN or not GIST_ID:
+        fail("Не заданы GIST_TOKEN или GIST_ID")
+
+    return {
+        "Authorization": f"Bearer {GIST_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "DVPN-Updater/3.0"
+    }
+
+
+def get_gist():
+    url = f"{GITHUB_API}/gists/{GIST_ID}"
+
+    response = requests.get(
+        url,
+        headers=gist_headers(),
+        timeout=TIMEOUT
+    )
+
+    if not response.ok:
+        fail(
+            f"Не удалось прочитать Gist: "
+            f"HTTP {response.status_code} {response.text[:500]}"
+        )
+
+    return response.json()
+
+
+def read_device_token():
+    log("Читаем Device Token из Gist...")
+
+    gist = get_gist()
+    file_info = gist.get("files", {}).get(TOKEN_FILENAME)
+
+    if not file_info:
+        log("device_token.txt отсутствует в Gist.")
+        return ""
+
+    content = file_info.get("content", "").strip()
+
+    if not content and file_info.get("raw_url"):
+        response = requests.get(
+            file_info["raw_url"],
+            timeout=TIMEOUT
+        )
+
+        if response.ok:
+            content = response.text.strip()
+
+    if not content:
+        log("Файл Device Token пустой.")
+        return ""
+
+    log("Device Token прочитан.")
+    return content
+
+
+def update_gist(files):
+    """
+    Обновляет только переданные файлы.
+    Остальные файлы Gist сохраняются.
+    """
+
+    url = f"{GITHUB_API}/gists/{GIST_ID}"
+
+    payload = {
+        "files": {
+            filename: {
+                "content": content
+            }
+            for filename, content in files.items()
+        }
+    }
+
+    response = requests.patch(
+        url,
+        headers=gist_headers(),
+        json=payload,
+        timeout=TIMEOUT
+    )
+
+    if not response.ok:
+        raise RuntimeError(
+            f"Gist PATCH HTTP {response.status_code}: "
+            f"{response.text[:1000]}"
+        )
+
+    log("Gist успешно обновлён: " + ", ".join(files.keys()))
+
+
+# ============================================================
+# DEVICE TOKEN
+# ============================================================
+
+def create_device_token():
+    if not APP_TOKEN:
+        fail("DVPN_APP_TOKEN отсутствует в GitHub Secrets")
+
+    log("Создаём новый Device Token через POST /device...")
+
+    response = api_request(
+        "POST",
+        f"{API}/device",
+        json={
+            "app_token": APP_TOKEN
+        },
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json"
+        }
+    )
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Создание Device Token: HTTP {response.status_code}: "
+            f"{response.text[:1000]}"
+        )
+
+    try:
+        token = response.json().get("data", {}).get("token", "")
+    except Exception:
+        token = ""
+
+    if not token:
+        raise RuntimeError("POST /device не вернул data.token")
+
+    log("Новый Device Token создан.")
+    return token
+
+
+# ============================================================
+# COUNTRY
+# ============================================================
+
+def extract_list(payload):
+    if isinstance(payload, list):
+        return payload
+
+    if not isinstance(payload, dict):
+        return []
+
+    data = payload.get("data")
+
+    if isinstance(data, list):
+        return data
 
     if isinstance(data, dict):
-        data = data.get("items") or data.get("countries") or []
+        for key in ("items", "results", "countries", "servers"):
+            if isinstance(data.get(key), list):
+                return data[key]
 
-    return data if isinstance(data, list) else []
+    for key in ("items", "results", "countries", "servers"):
+        if isinstance(payload.get(key), list):
+            return payload[key]
+
+    return []
 
 
-def resolve_country_ids():
-    if COUNTRY.lower() in ("all", "*", "any", ""):
+def resolve_country():
+    if not COUNTRY_FILTER or COUNTRY_FILTER.lower() == "all":
+        log("Фильтр страны: ALL")
         return None
 
-    countries = get_countries()
-    wanted = COUNTRY.casefold()
+    log("Получаем список стран...")
 
-    matches = [
-        item for item in countries
-        if (
-            str(item.get("id", "")).casefold() == wanted
-            or str(item.get("name", "")).casefold() == wanted
-            or str(item.get("code", "")).casefold() == wanted
-        )
-    ]
+    payload = api_json("GET", f"{API}/country")
+    countries = extract_list(payload)
 
-    if not matches:
-        available = ", ".join(
-            f"{c.get('name')} ({c.get('code')})"
-            for c in countries
-            if isinstance(c, dict)
-        )
+    wanted = COUNTRY_FILTER.strip().lower()
 
-        raise UpdaterError(
-            f"Страна '{COUNTRY}' не найдена. Доступны: {available}"
-        )
+    for country in countries:
+        if not isinstance(country, dict):
+            continue
 
-    return {str(item["id"]) for item in matches}
+        values = [
+            str(country.get("id", "")),
+            str(country.get("name", "")),
+            str(country.get("code", "")),
+            str(country.get("iso_code", ""))
+        ]
+
+        if any(value.lower() == wanted for value in values if value):
+            country_id = country.get("id")
+
+            if not country_id:
+                break
+
+            log(f"Выбрана страна: {country.get('name', country_id)}")
+            return str(country_id)
+
+    fail(f"Страна '{COUNTRY_FILTER}' не найдена в /country")
 
 
-# ===================== SERVERS =====================
+# ============================================================
+# SERVER LIST
+# ============================================================
 
-def get_servers(country_ids=None):
-    servers = []
+def get_servers(country_id=None):
+    log("Получаем список V2RAY серверов...")
+
+    result = []
     offset = 0
 
     while True:
-        params = {
-            "filter": "V2RAY",
-            "offset": offset,
-            "limit": PAGE_SIZE
-        }
-
-        response = authorized_request(
-            "GET",
-            "/server",
-            params=params
+        url = (
+            f"{API}/server"
+            f"?filter=V2RAY&offset={offset}&limit={PAGE_SIZE}"
         )
 
-        data = get_json_data(
-            response,
-            f"GET /server offset={offset}"
-        )
+        payload = api_json("GET", url)
+        page = extract_list(payload)
 
-        if isinstance(data, dict):
-            items = (
-                data.get("items")
-                or data.get("servers")
-                or data.get("data")
-                or []
-            )
-        else:
-            items = data
-
-        if not isinstance(items, list):
-            raise UpdaterError("Неожиданный формат списка серверов.")
-
-        if not items:
+        if not page:
             break
 
-        for server in items:
+        selected = []
+
+        for server in page:
             if not isinstance(server, dict):
                 continue
 
-            if server.get("is_available") is False:
+            if not server.get("is_available", False):
                 continue
 
-            if (
-                country_ids is not None
-                and str(server.get("country_id")) not in country_ids
-            ):
-                continue
+            if country_id:
+                if str(server.get("country_id", "")) != country_id:
+                    continue
 
-            servers.append(server)
+            selected.append(server)
+
+        result.extend(selected)
 
         log(
-            f"Страница offset={offset}: получено {len(items)}, "
-            f"отобрано {len(servers)}"
+            f"Страница offset={offset}: "
+            f"получено {len(page)}, отобрано {len(selected)}"
         )
 
-        if len(items) < PAGE_SIZE:
+        if len(page) < PAGE_SIZE:
             break
 
         offset += PAGE_SIZE
         time.sleep(PAGE_DELAY)
 
+    # Убираем повторяющиеся ID
     unique = {}
+    for server in result:
+        server_id = server.get("id")
+        if server_id:
+            unique[server_id] = server
 
-    for server in servers:
-        sid = server.get("id")
-        if sid:
-            unique[str(sid)] = server
+    result = list(unique.values())
 
-    return list(unique.values())
+    log(f"Доступных серверов: {len(result)}")
+
+    if not result:
+        fail("Нет доступных серверов для выбранного фильтра")
+
+    return result
 
 
-# ===================== CREDENTIALS =====================
+# ============================================================
+# CREDENTIALS
+# ============================================================
 
-def get_credentials(server_id):
-    path = (
-        f"/server/{quote(str(server_id), safe='')}"
-        f"/credentials"
+def credentials_request(token, server_id):
+    headers = {
+        "X-Device-Token": token,
+        "Accept": "application/json",
+        "User-Agent": "DVPN-Updater/3.0"
+    }
+
+    response = api_request(
+        "POST",
+        f"{API}/server/{server_id}/credentials",
+        headers=headers
     )
 
-    response = authorized_request("POST", path)
-
-    if response.status_code == 429:
-        log(f"HTTP 429 для {server_id}. Ожидание 30 секунд.")
-        time.sleep(30)
-        response = authorized_request("POST", path)
-
-    return get_json_data(response, f"Credentials {server_id}")
+    return response
 
 
-def decode_handshake(credential):
-    handshake = (
-        credential
-        .get("connection_handshake", {})
-        .get("response", {})
-    )
-
-    addrs = handshake.get("addrs") or []
-    ip = str(addrs[0]).strip() if addrs else ""
-
-    encoded = handshake.get("data", "")
+def parse_credentials(response):
+    if response.status_code != 200:
+        return None
 
     try:
-        decoded = base64.b64decode(
-            encoded + "=" * (-len(encoded) % 4)
-        )
+        payload = response.json()
+        data = payload["data"]
 
-        obj = json.loads(decoded.decode("utf-8"))
+        handshake = data["connection_handshake"]["response"]
+        addresses = handshake.get("addrs", [])
+        encoded = handshake.get("data", "")
 
-    except Exception as exc:
-        raise UpdaterError(f"Ошибка декодирования metadata: {exc}")
+        if not data.get("uid") or not addresses or not encoded:
+            return None
 
-    if isinstance(obj, dict):
-        metadata = obj.get("metadata") or []
-    elif isinstance(obj, list):
-        metadata = obj
-    else:
-        metadata = []
+        decoded = base64.b64decode(encoded)
+        metadata = json.loads(decoded)
 
-    return ip, metadata
+        if not isinstance(metadata.get("metadata"), list):
+            return None
 
+        return data
 
-# ===================== VMESS / ULINK =====================
-
-def build_vmess(ip, port, uid, name):
-    config = {
-        "v": "2",
-        "ps": name,
-        "add": ip,
-        "port": str(port),
-        "id": uid,
-        "aid": "0",
-        "scy": "auto",
-        "net": "grpc",
-        "type": "gun",
-        "host": "",
-        "path": "",
-        "tls": "",
-        "sni": "",
-        "alpn": "",
-        "fp": ""
-    }
-
-    raw = json.dumps(
-        config,
-        separators=(",", ":"),
-        ensure_ascii=False
-    ).encode()
-
-    return "vmess://" + base64.b64encode(raw).decode()
+    except Exception:
+        return None
 
 
-def build_ulink(ip, port, uid, name):
-    return {
-        "server": ip,
-        "server_port": int(port),
-        "tag": name,
-        "type": "vmess",
-        "uuid": uid,
-        "security": "auto",
-        "transport": {
-            "type": "grpc",
-            "service_name": ""
-        }
-    }
+def probe_token(token, servers):
+    """
+    Проверяет возможность создания credentials.
+    Не использует GET /device как критерий работоспособности.
+    """
 
+    log("Проверяем Device Token через создание credentials...")
 
-def process_servers(servers):
-    vmess_links = []
-    ulink_items = []
-    records = []
+    statuses = []
 
-    for index, server in enumerate(servers, 1):
-        sid = server.get("id")
-        name = str(server.get("name") or f"DVPN-{index}")
+    for index, server in enumerate(servers[:PROBE_LIMIT], 1):
+        server_id = server["id"]
+        name = server.get("name", server_id)
 
-        if not sid:
-            continue
-
-        log(f"[{index}/{len(servers)}] Получаем credentials: {name}")
+        log(f"Проверка [{index}/{min(len(servers), PROBE_LIMIT)}]: {name}")
 
         try:
-            credential = get_credentials(sid)
+            response = credentials_request(token, server_id)
+            statuses.append(response.status_code)
 
-            ip, metadata = decode_handshake(credential)
-            uid = credential.get("uid")
+            credentials = parse_credentials(response)
 
-            if not ip or not uid:
-                log(f"Пропуск {name}: отсутствует IP или UID.")
-                continue
+            if credentials:
+                log(f"Device Token рабочий. Credentials получены: {name}")
+                return server_id, credentials
 
-            grpc_variants = [
-                item for item in metadata
-                if (
-                    isinstance(item, dict)
-                    and str(item.get("transport_protocol")) == "3"
-                )
-            ]
+            log(
+                f"Credentials не получены: "
+                f"HTTP {response.status_code}"
+            )
 
-            if not grpc_variants:
-                log(f"Пропуск {name}: gRPC не найден.")
-                continue
+        except requests.RequestException as error:
+            log(f"Сетевая ошибка при проверке: {error}")
+            raise RuntimeError(
+                "Сетевая ошибка проверки токена. "
+                "Новый токен создавать не будем."
+            )
 
-            generated = 0
+        time.sleep(CREDENTIAL_DELAY)
 
-            for variant_index, variant in enumerate(grpc_variants, 1):
-                port = variant.get("port")
-
-                if not port:
-                    continue
-
-                tag = (
-                    name
-                    if len(grpc_variants) == 1
-                    else f"{name}-grpc{variant_index}"
-                )
-
-                vmess_links.append(
-                    build_vmess(ip, port, uid, tag)
-                )
-
-                ulink_items.append(
-                    build_ulink(ip, port, uid, tag)
-                )
-
-                records.append({
-                    "server_id": sid,
-                    "name": name,
-                    "ip": ip,
-                    "port": int(port),
-                    "uid": uid,
-                    "transport_protocol": variant.get(
-                        "transport_protocol"
-                    ),
-                    "transport_security": variant.get(
-                        "transport_security"
-                    )
-                })
-
-                generated += 1
-
-            log(f"  Создано gRPC конфигураций: {generated}")
-
-        except Exception as exc:
-            log(f"  ERROR {name}: {exc}")
-
-        if index < len(servers):
-            time.sleep(SERVER_DELAY)
-
-    return vmess_links, ulink_items, records
-
-
-# ===================== IDEONE =====================
-
-def update_ideone(content):
-    if not (
-        IDEONE_ID
-        and IDEONE_AUTOLOGIN
-        and IDEONE_USERNAME
-    ):
-        log("Ideone не настроен. Пропускаем.")
-        return
-
-    response = session.post(
-        "https://ideone.com/submitedit",
-        cookies={
-            "autologin": IDEONE_AUTOLOGIN,
-            "autologin_u": IDEONE_USERNAME
-        },
-        data={
-            "input": "",
-            "source": content,
-            "link": IDEONE_ID,
-            "only_save": "true"
-        },
-        timeout=REQUEST_TIMEOUT
-    )
-
-    if response.status_code != 200:
-        raise UpdaterError(
-            f"Ideone update: HTTP {response.status_code}"
+    if statuses and all(status == 429 for status in statuses):
+        raise RuntimeError(
+            "Все проверочные запросы получили HTTP 429. "
+            "Токен не заменяем."
         )
 
-    log("Ideone обновлён.")
+    return None, None
 
 
-# ===================== GIST =====================
+def get_working_token(old_token, servers):
+    if old_token:
+        try:
+            server_id, credentials = probe_token(old_token, servers)
 
-def update_gist(content):
-    if not (GIST_TOKEN and GIST_ID):
-        log("Gist не настроен. Пропускаем.")
-        return
+            if credentials:
+                return old_token, server_id, credentials
 
-    response = session.patch(
-        f"https://api.github.com/gists/{GIST_ID}",
-        headers={
-            "Authorization": f"Bearer {GIST_TOKEN}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28"
-        },
-        json={
-            "files": {
-                "gistfile1.txt": {
-                    "content": content
-                }
-            }
-        },
-        timeout=REQUEST_TIMEOUT
-    )
+            log(
+                "Старый токен не смог создать credentials "
+                "на проверенных серверах."
+            )
 
-    if response.status_code != 200:
-        raise UpdaterError(
-            f"Gist update: HTTP {response.status_code}: "
-            f"{response.text[:300]}"
+        except RuntimeError as error:
+            fail(str(error))
+
+    log("Требуется новый Device Token.")
+
+    new_token = create_device_token()
+
+    try:
+        server_id, credentials = probe_token(new_token, servers)
+    except RuntimeError as error:
+        fail("Ошибка проверки нового токена: " + str(error))
+
+    if not credentials:
+        fail(
+            "Новый Device Token тоже не смог создать credentials. "
+            "Gist не изменён."
         )
 
-    log("GitHub Gist обновлён.")
+    # Сохраняем токен только после успешного credentials.
+    update_gist({
+        TOKEN_FILENAME: new_token + "\n"
+    })
+
+    log("Новый рабочий Device Token сохранён в Gist.")
+
+    return new_token, server_id, credentials
 
 
-# ===================== MAIN =====================
+# ============================================================
+# VMESS gRPC
+# ============================================================
 
-def main():
-    log("DVPN updater started.")
+def generate_vmess(server, credentials):
+    handshake = credentials["connection_handshake"]["response"]
 
-    load_device_token()
+    addresses = handshake.get("addrs", [])
+    if not addresses:
+        return []
 
-    country_ids = resolve_country_ids()
+    address = addresses[0]
+    uid = credentials.get("uid")
 
-    log(
-        f"Фильтр страны: {COUNTRY}"
-        if country_ids
-        else "Фильтр страны: ALL"
-    )
+    if not uid:
+        return []
 
-    servers = get_servers(country_ids)
+    encoded = handshake.get("data", "")
+    decoded = json.loads(base64.b64decode(encoded))
 
-    log(f"Доступных серверов: {len(servers)}")
+    metadata_list = decoded.get("metadata", [])
 
-    if not servers:
-        raise UpdaterError("Серверы не найдены.")
+    result = []
 
-    vmess_links, ulink_items, records = process_servers(servers)
+    for metadata in metadata_list:
+        if str(metadata.get("transport_protocol")) != "3":
+            continue
 
-    if not vmess_links:
-        raise UpdaterError(
-            "Не удалось создать gRPC VMess. "
-            "Ideone и Gist не обновлялись."
-        )
+        port = str(metadata.get("port", ""))
 
-    vmess_content = "\n".join(vmess_links) + "\n"
+        if not port:
+            continue
 
-    ulink_content = (
-        "ulink://install/?content="
-        + base64.b64encode(
+        name = server.get("name", "DVPN")
+
+        config = {
+            "v": "2",
+            "ps": name,
+            "add": address,
+            "port": port,
+            "id": uid,
+            "aid": "0",
+            "scy": "auto",
+            "net": "grpc",
+            "type": "gun",
+            "host": "",
+            "path": "",
+            "tls": "",
+            "sni": "",
+            "alpn": "",
+            "fp": ""
+        }
+
+        encoded_config = base64.b64encode(
             json.dumps(
-                ulink_items,
-                separators=(",", ":"),
-                ensure_ascii=False
+                config,
+                ensure_ascii=False,
+                separators=(",", ":")
             ).encode()
         ).decode()
+
+        result.append("vmess://" + encoded_config)
+
+    return result
+
+
+# ============================================================
+# IDEONE
+# ============================================================
+
+def update_ideone(content):
+    required = (
+        IDEONE_ID,
+        IDEONE_AUTOLOGIN,
+        IDEONE_USERNAME
     )
 
-    with open("vmess.txt", "w", encoding="utf-8") as f:
-        f.write(vmess_content)
+    if not all(required):
+        fail(
+            "Не заданы IDEONE_ID, IDEONE_AUTOLOGIN "
+            "или IDEONE_USERNAME"
+        )
 
-    with open("ulink.txt", "w", encoding="utf-8") as f:
-        f.write(ulink_content + "\n")
+    cookies = {
+        "autologin": IDEONE_AUTOLOGIN,
+        "autologin_u": IDEONE_USERNAME
+    }
 
-    with open("configs.txt", "w", encoding="utf-8") as f:
-        json.dump(records, f, ensure_ascii=False, indent=2)
+    data = {
+        "input": "",
+        "source": content,
+        "link": IDEONE_ID,
+        "only_save": "true"
+    }
 
-    log(f"VMess: {len(vmess_links)}")
-    log(f"Ulink: {len(ulink_items)}")
+    log("Обновляем Ideone...")
 
-    update_ideone(vmess_content)
-    update_gist(vmess_content)
+    response = requests.post(
+        IDEONE_URL,
+        cookies=cookies,
+        data=data,
+        timeout=TIMEOUT,
+        allow_redirects=True
+    )
 
-    log("Работа завершена успешно.")
+    if not response.ok:
+        raise RuntimeError(
+            f"Ideone HTTP {response.status_code}: "
+            f"{response.text[:500]}"
+        )
+
+    log("Ideone: запрос отправлен успешно.")
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    log("DVPN VMess gRPC updater started.")
+
+    if not GIST_ID or not GIST_TOKEN:
+        fail("Не заданы GIST_ID / GIST_TOKEN")
+
+    if not APP_TOKEN:
+        fail("Не задан DVPN_APP_TOKEN")
+
+    # 1. Список серверов
+    country_id = resolve_country()
+    servers = get_servers(country_id)
+
+    # 2. Старый токен из Gist
+    old_token = read_device_token()
+
+    # 3. Проверка реальных credentials
+    token, probe_server_id, probe_credentials = get_working_token(
+        old_token,
+        servers
+    )
+
+    # 4. Получение credentials и генерация VMess
+    vmess_links = []
+    successful = 0
+    failed = 0
+
+    log("Начинаем генерацию VMess gRPC...")
+
+    for index, server in enumerate(servers, 1):
+        server_id = server["id"]
+        name = server.get("name", server_id)
+
+        log(f"[{index}/{len(servers)}] {name}")
+
+        try:
+            if server_id == probe_server_id:
+                credentials = probe_credentials
+                log("Используем уже полученные проверочные credentials.")
+            else:
+                response = credentials_request(token, server_id)
+
+                credentials = parse_credentials(response)
+
+                if not credentials:
+                    log(
+                        f"Credentials ошибка: "
+                        f"HTTP {response.status_code}"
+                    )
+                    failed += 1
+                    time.sleep(CREDENTIAL_DELAY)
+                    continue
+
+            links = generate_vmess(server, credentials)
+
+            if links:
+                vmess_links.extend(links)
+                successful += 1
+
+                log(f"Добавлено VMess gRPC: {len(links)}")
+            else:
+                log("gRPC metadata отсутствует.")
+                failed += 1
+
+        except Exception as error:
+            log(f"Ошибка сервера {name}: {error}")
+            failed += 1
+
+        time.sleep(CREDENTIAL_DELAY)
+
+    # Удаляем дубликаты ссылок, сохраняя порядок
+    vmess_links = list(dict.fromkeys(vmess_links))
+
+    if not vmess_links:
+        fail("Не удалось создать ни одной VMess gRPC ссылки.")
+
+    output = "\n".join(vmess_links) + "\n"
+
+    log("--------------------------------")
+    log(f"Серверов успешно обработано: {successful}")
+    log(f"Ошибок серверов: {failed}")
+    log(f"VMess gRPC ссылок: {len(vmess_links)}")
+    log("--------------------------------")
+
+    # 5. Публикация
+    update_ideone(output)
+
+    update_gist({
+        OUTPUT_FILENAME: output
+    })
+
+    log("DVPN VMess gRPC updater completed successfully.")
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        log("Прервано пользователем.")
-        sys.exit(130)
-    except Exception as exc:
-        log(f"FATAL: {exc}")
-        sys.exit(1)
+        fail("Остановлено пользователем.")
+    except Exception as error:
+        fail(str(error))
